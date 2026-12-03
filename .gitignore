@@ -1,0 +1,38 @@
+# Python & environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+env/
+
+# ML artifacts, caches & large datasets
+data/
+cache/
+outputs/
+runs/
+*.npy
+*.npz
+*.pt
+*.pth
+*.onnx
+*.engine
+*.tar
+*.tar.gz
+*.7z
+*.zip
+
+# Jupyter / IDE / OS
+.ipynb_checkpoints/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Local Notes
+block_3_code
+tasks_18-08-26.md
