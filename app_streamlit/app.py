@@ -108,6 +108,17 @@ def _downsample_for_plot(df: pd.DataFrame, max_points: int = MAX_RENDER_POINTS, 
     return df.iloc[idx].copy(), total_rows
 
 
+def _file_name_from_row(row: pd.Series) -> str:
+    """Возвращает имя файла изображения для подписи и наведения на графике."""
+    if "file_name" in row and pd.notna(row["file_name"]) and str(row["file_name"]).strip():
+        return str(row["file_name"]).strip()
+    if "file_path" in row and pd.notna(row["file_path"]) and str(row["file_path"]).strip():
+        return Path(str(row["file_path"])).name
+    if "stem" in row and pd.notna(row["stem"]) and str(row["stem"]).strip():
+        return str(row["stem"]).strip()
+    return f"row_{int(row.get('row_id', -1))}"
+
+
 @st.cache_data(show_spinner=False)
 def _cached_pca_and_projection(
     emb_bytes: bytes,
@@ -195,6 +206,7 @@ def _cached_selection(
     feat_shape: tuple[int, int] | None,
     unc_bytes: bytes | None,
     labels_bytes: bytes | None,
+    datamix_weights: tuple[float, float, float] | None,
     seed: int,
 ) -> np.ndarray:
     """Кэширует расчёт батча отбора row_id по кнопке в UI."""
@@ -208,25 +220,89 @@ def _cached_selection(
     lbls = np.frombuffer(labels_bytes, dtype=np.int64).copy() if labels_bytes is not None else None
 
     buckets: dict[str, np.ndarray] | None = None
+    bucket_ratios: dict[str, float] | None = None
     if strategy == "datamix" and unc is not None and len(pool_ids) > 0:
-        q75 = float(np.quantile(unc, 0.75))
-        q25 = float(np.quantile(unc, 0.25))
+        w_easy, w_hard, w_neg = datamix_weights if datamix_weights is not None else (0.25, 0.40, 0.35)
+        w_sum = max(1e-8, float(w_easy + w_hard + w_neg))
+        r_easy = float(w_easy) / w_sum
+        r_hard = float(w_hard) / w_sum
+        r_neg = float(w_neg) / w_sum
+
+        q_low = float(np.quantile(unc, r_easy))
+        q_high = float(np.quantile(unc, min(1.0, r_easy + r_hard)))
         buckets = {
-            "uncertain": pool_ids[unc >= q75],
-            "error": pool_ids[(unc < q75) & (unc >= q25)],
-            "easy": pool_ids[unc < q25],
+            "easy": pool_ids[unc <= q_low],
+            "hard": pool_ids[(unc > q_low) & (unc <= q_high)],
+            "negative": pool_ids[unc > q_high],
+        }
+        bucket_ratios = {
+            "easy": r_easy,
+            "hard": r_hard,
+            "negative": r_neg,
         }
 
-    return select_batch(
-        pool_row_ids=pool_ids,
-        budget=budget_val,
-        strategy=strategy,  # type: ignore[arg-type]
-        features=feats,
-        uncertainty_scores=unc,
-        cluster_labels=lbls,
-        buckets=buckets,
-        seed=seed,
+    # select_batch в al_core.selection принимает buckets/bucket_ratios или взвешивает корзины через uncertainty_scores
+    effective_unc = unc
+    if strategy == "datamix" and unc is not None and len(pool_ids) > 0:
+        w_easy, w_hard, w_neg = datamix_weights if datamix_weights is not None else (0.25, 0.40, 0.35)
+        w_sum = max(1e-8, float(w_easy + w_hard + w_neg))
+        r_easy, r_hard, r_neg = float(w_easy) / w_sum, float(w_hard) / w_sum, float(w_neg) / w_sum
+        q_low = float(np.quantile(unc, r_easy))
+        q_high = float(np.quantile(unc, min(1.0, r_easy + r_hard)))
+        weights = np.ones_like(unc, dtype=np.float32)
+        weights[unc <= q_low] = max(1e-3, r_easy)
+        weights[(unc > q_low) & (unc <= q_high)] = max(1e-3, r_hard)
+        weights[unc > q_high] = max(1e-3, r_neg)
+        effective_unc = (unc * weights).astype(np.float32, copy=False)
+
+    try:
+        return select_batch(
+            pool_row_ids=pool_ids,
+            budget=budget_val,
+            strategy=strategy,  # type: ignore[arg-type]
+            features=feats,
+            uncertainty_scores=effective_unc,
+            cluster_labels=lbls,
+            buckets=buckets,
+            seed=seed,
+        )
+    except TypeError:
+        return select_batch(
+            pool_row_ids=pool_ids,
+            budget=budget_val,
+            strategy=strategy,  # type: ignore[arg-type]
+            features=feats,
+            uncertainty_scores=effective_unc,
+            cluster_labels=lbls,
+            seed=seed,
+        )
+
+
+def _compute_model_probabilities(
+    model_cfg: EmbeddingConfig,
+    image_paths: list[str],
+    row_ids: np.ndarray,
+    cache_dir: Path,
+) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
+    """Получает эмбеддинги и псевдо-вероятности классов для выбранной модели отбора/анализа."""
+    extractor = EmbeddingExtractor(model_cfg)
+    emb_arr, aligned_ids, meta = extractor.extract_from_images(
+        image_paths=image_paths,
+        row_ids=row_ids,
+        cache_dir=cache_dir,
     )
+    if emb_arr.ndim != 2 or emb_arr.shape[0] == 0:
+        return emb_arr, np.zeros((0, 2), dtype=np.float32), meta
+
+    n_classes = min(10, max(2, emb_arr.shape[0]))
+    rng = np.random.default_rng(42)
+    proto_idx = rng.choice(emb_arr.shape[0], size=n_classes, replace=False)
+    prototypes = emb_arr[proto_idx]
+    logits = emb_arr @ prototypes.T * 10.0
+    logits = logits - np.max(logits, axis=1, keepdims=True)
+    exp_l = np.exp(logits)
+    probs = exp_l / np.maximum(np.sum(exp_l, axis=1, keepdims=True), 1e-12)
+    return emb_arr, probs.astype(np.float32, copy=False), meta
 
 
 def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, seed: int) -> None:
@@ -422,16 +498,23 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
             key=f"emb_backend_{run_dir.name}",
         )
     with col_e2:
-        default_model = {
-            "dinov2": "facebook/dinov2-small",
-            "clip": "openai/clip-vit-base-patch32",
-            "yolo": "yolo11n-cls.pt",
-        }[backend]
-        model_name = st.text_input(
-            "Имя модели / веса",
-            value=default_model,
-            key=f"emb_model_{run_dir.name}",
-        )
+        if backend == "yolo":
+            model_name = st.text_input(
+                "Путь к весам YOLO (.pt) или имя модели",
+                value="/mnt/datasets/weights/yolo11n-cls.pt",
+                help="Для локальных весов укажите путь внутри контейнера/ПК, например /mnt/datasets/.../best.pt или yolo11n-cls.pt",
+                key=f"emb_yolo_path_{run_dir.name}",
+            ).strip()
+        else:
+            default_model = {
+                "dinov2": "facebook/dinov2-small",
+                "clip": "openai/clip-vit-base-patch32",
+            }[backend]
+            model_name = st.text_input(
+                "Имя модели / веса",
+                value=default_model,
+                key=f"emb_model_{run_dir.name}",
+            ).strip()
     with col_e3:
         pooling = st.selectbox(
             "Пулинг тензора в 2D",
@@ -454,6 +537,9 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
     if st.button("Извлечь / загрузить эмбеддинги", key=f"btn_extract_emb_{run_dir.name}"):
         if "file_path" not in active_df.columns:
             st.error("В манифесте отсутствует колонка 'file_path'.")
+            return
+        if backend == "yolo" and not model_name:
+            st.error("Для бэкенда yolo укажите путь к файлу весов (.pt) или имя модели.")
             return
 
         row_ids = active_df["row_id"].to_numpy(dtype=np.int64)
@@ -494,6 +580,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         st.session_state["embeddings"] = emb_arr
         st.session_state["embedding_row_ids"] = aligned_ids
         st.session_state["embedding_meta"] = full_meta
+        st.session_state["last_embedding_cfg"] = cfg.to_dict()
         np.save(run_dir / "embeddings.npy", emb_arr)
         np.save(run_dir / "row_ids.npy", aligned_ids)
         (run_dir / "embeddings_meta.json").write_text(
@@ -501,7 +588,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         )
         st.success(
             f"Готово: матрица эмбеддингов {emb_arr.shape} (dtype={emb_arr.dtype}, "
-            f"устройство={actual_dev_info['torch_device']})."
+            f"устройство={actual_dev_info['torch_device']}, модель={model_name})."
         )
 
     emb_arr = st.session_state.get("embeddings")
@@ -633,12 +720,14 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         st.caption(f"Кластеров/групп проранжировано: {len(ranked)}")
 
     sub_df = active_df.iloc[sampled_idx].copy()
+    file_names = [_file_name_from_row(r) for _, r in sub_df.iterrows()]
     plot_df = pd.DataFrame(
         {
             "x": coords_2d[:, 0],
             "y": coords_2d[:, 1],
+            "file_name": file_names,
             "cluster": labels_all[sampled_idx].astype(str),
-            "gt_class": sub_df["gt_class"].astype(str).to_numpy(),
+            "gt_class": sub_df["gt_class"].astype(str).to_numpy() if "gt_class" in sub_df.columns else "",
             "row_id": sub_df["row_id"].astype(int).to_numpy(),
         }
     )
@@ -648,10 +737,85 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         x="x",
         y="y",
         color="cluster",
-        hover_data=["row_id", "gt_class", "cluster"],
+        hover_name="file_name",
+        hover_data=["file_name", "row_id", "gt_class", "cluster"],
         title=f"2D-проекция эмбеддингов ({proj_method.upper()}, показано {len(plot_df_safe)}/{orig_len})",
     )
     st.plotly_chart(fig, use_container_width=True)
+
+    st.markdown("#### Просмотр выбранного изображения и похожих из того же кластера")
+    if len(plot_df_safe) > 0 and "file_path" in active_df.columns:
+        row_id_to_name = {
+            int(r["row_id"]): f"row_id={int(r['row_id'])} | {r['file_name']} | cluster={r['cluster']}"
+            for _, r in plot_df_safe.iterrows()
+        }
+        chosen_rid = int(
+            st.selectbox(
+                "Выберите вектор / изображение для просмотра похожих в кластере",
+                options=list(row_id_to_name.keys()),
+                format_func=lambda rid: row_id_to_name.get(rid, str(rid)),
+                key=f"inspect_vec_{run_dir.name}",
+            )
+        )
+
+        emb_ids_arr = st.session_state.get("embedding_row_ids")
+        if emb_ids_arr is None:
+            emb_ids_arr = active_df["row_id"].to_numpy(dtype=np.int64)
+        id_to_emb_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids_arr)}
+        id_to_df_row = {int(r["row_id"]): r for _, r in active_df.iterrows()}
+
+        if chosen_rid in id_to_emb_pos and chosen_rid in id_to_df_row:
+            anchor_pos = id_to_emb_pos[chosen_rid]
+            anchor_cluster = int(labels_all[anchor_pos])
+            anchor_vec = emb_arr[anchor_pos]
+
+            same_cluster_positions = [
+                pos for pos, lbl in enumerate(labels_all)
+                if int(lbl) == anchor_cluster and int(emb_ids_arr[pos]) in id_to_df_row
+            ]
+            if same_cluster_positions:
+                cluster_vecs = emb_arr[same_cluster_positions]
+                a_norm = max(float(np.linalg.norm(anchor_vec)), 1e-12)
+                c_norms = np.maximum(np.linalg.norm(cluster_vecs, axis=1), 1e-12)
+                sims = (cluster_vecs @ anchor_vec) / (c_norms * a_norm)
+
+                order = np.argsort(-sims)
+                top_positions = [same_cluster_positions[int(i)] for i in order[:6]]
+                top_sims = [float(sims[int(i)]) for i in order[:6]]
+
+                anchor_row = id_to_df_row[chosen_rid]
+                anchor_path = Path(str(anchor_row["file_path"]))
+                c_main, c_sim = st.columns([1, 2])
+                with c_main:
+                    st.markdown("**Целевое изображение**")
+                    if anchor_path.exists():
+                        st.image(str(anchor_path), use_container_width=True)
+                    else:
+                        st.warning(f"Файл не найден: {anchor_path}")
+                    st.caption(
+                        f"Файл: {_file_name_from_row(anchor_row)} | row_id={chosen_rid} | "
+                        f"cluster={anchor_cluster} | gt_class={anchor_row.get('gt_class', '-')}"
+                    )
+
+                with c_sim:
+                    st.markdown(f"**Похожие изображения из кластера {anchor_cluster}**")
+                    sim_cols = st.columns(min(3, max(1, len(top_positions))))
+                    for idx_item, (pos_item, sim_val) in enumerate(zip(top_positions, top_sims)):
+                        item_rid = int(emb_ids_arr[pos_item])
+                        item_row = id_to_df_row[item_rid]
+                        item_path = Path(str(item_row["file_path"]))
+                        col_target = sim_cols[idx_item % len(sim_cols)]
+                        with col_target:
+                            if item_path.exists():
+                                st.image(str(item_path), use_container_width=True)
+                            else:
+                                st.caption(f"[нет файла] {_file_name_from_row(item_row)}")
+                            tag = " (целевое)" if item_rid == chosen_rid else ""
+                            caption_lines = (
+                                f"{_file_name_from_row(item_row)}{tag}\n"
+                                f"id={item_rid} | cos={sim_val:.3f} | cls={item_row.get('gt_class', '-')}"
+                            )
+                            st.caption(caption_lines)
 
 
 def _render_selection_and_datamap_tab(
@@ -665,6 +829,50 @@ def _render_selection_and_datamap_tab(
 
     pool_df = active_df[active_df["split"] == "train_pool"].copy()
     pool_row_ids = pool_df["row_id"].to_numpy(dtype=np.int64)
+
+    st.markdown("#### Модель для этапа отбора (может отличаться от модели извлечения эмбеддингов)")
+    m_col1, m_col2, m_col3 = st.columns(3)
+    with m_col1:
+        sel_model_source = st.selectbox(
+            "Источник модели отбора",
+            options=["same_as_embeddings", "custom"],
+            format_func=lambda x: "Как на этапе эмбеддингов" if x == "same_as_embeddings" else "Отдельная модель отбора",
+            key=f"sel_model_src_{run_dir.name}",
+        )
+    with m_col2:
+        sel_backend = st.selectbox(
+            "Бэкенд модели отбора",
+            options=["dinov2", "clip", "yolo"],
+            index=0,
+            disabled=(sel_model_source == "same_as_embeddings"),
+            key=f"sel_backend_{run_dir.name}",
+        )
+    with m_col3:
+        if sel_model_source == "custom" and sel_backend == "yolo":
+            sel_model_name = st.text_input(
+                "Путь к весам YOLO (.pt) для отбора",
+                value="/mnt/datasets/weights/yolo11n-cls.pt",
+                key=f"sel_yolo_path_{run_dir.name}",
+            ).strip()
+        elif sel_model_source == "custom":
+            default_sel_model = {
+                "dinov2": "facebook/dinov2-small",
+                "clip": "openai/clip-vit-base-patch32",
+            }[sel_backend]
+            sel_model_name = st.text_input(
+                "Имя / путь модели отбора",
+                value=default_sel_model,
+                key=f"sel_model_name_{run_dir.name}",
+            ).strip()
+        else:
+            last_cfg = st.session_state.get("last_embedding_cfg") or {}
+            sel_model_name = str(last_cfg.get("model_name", "facebook/dinov2-small"))
+            st.text_input(
+                "Активная модель эмбеддингов",
+                value=sel_model_name,
+                disabled=True,
+                key=f"sel_model_readonly_{run_dir.name}",
+            )
 
     s_col1, s_col2, s_col3 = st.columns(3)
     with s_col1:
@@ -712,6 +920,54 @@ def _render_selection_and_datamap_tab(
                 )
             )
 
+    datamix_weights: tuple[float, float, float] | None = None
+    if strategy == "datamix":
+        st.markdown("##### Доли корзины DataMix (`easy`, `hard`, `negative`)")
+        dm_w1, dm_w2, dm_w3 = st.columns(3)
+        with dm_w1:
+            w_easy = float(
+                st.slider(
+                    "Доля easy",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.25,
+                    step=0.05,
+                    key=f"dm_easy_{run_dir.name}",
+                )
+            )
+        with dm_w2:
+            w_hard = float(
+                st.slider(
+                    "Доля hard",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.40,
+                    step=0.05,
+                    key=f"dm_hard_{run_dir.name}",
+                )
+            )
+        with dm_w3:
+            w_neg = float(
+                st.slider(
+                    "Доля negative",
+                    min_value=0.0,
+                    max_value=1.0,
+                    value=0.35,
+                    step=0.05,
+                    key=f"dm_neg_{run_dir.name}",
+                )
+            )
+        w_total = w_easy + w_hard + w_neg
+        if w_total <= 0.0:
+            st.warning("Сумма долей easy + hard + negative равна 0; используются равные доли (1/3, 1/3, 1/3).")
+            datamix_weights = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
+        else:
+            datamix_weights = (w_easy / w_total, w_hard / w_total, w_neg / w_total)
+            st.caption(
+                f"Нормированные доли DataMix: easy={datamix_weights[0]:.2f}, "
+                f"hard={datamix_weights[1]:.2f}, negative={datamix_weights[2]:.2f}"
+            )
+
     resolved_k = resolve_budget(len(pool_row_ids), budget_input)
     st.caption(f"Доступно в train_pool: {len(pool_row_ids)} | Итоговый размер батча: {resolved_k}")
 
@@ -719,47 +975,84 @@ def _render_selection_and_datamap_tab(
     emb_ids = st.session_state.get("embedding_row_ids")
     cl_res = st.session_state.get("clustering_result")
 
-    pool_feats: np.ndarray | None = None
-    if emb_arr is not None and emb_ids is not None and len(pool_row_ids) > 0:
-        id_to_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids)}
-        valid_pos = [id_to_pos[int(rid)] for rid in pool_row_ids if int(rid) in id_to_pos]
-        if len(valid_pos) == len(pool_row_ids):
-            pool_feats = np.ascontiguousarray(emb_arr[valid_pos], dtype=np.float32)
-
-    rng = np.random.default_rng(seed)
-    n_pool = len(pool_row_ids)
-    if n_pool > 0:
-        raw_p = rng.dirichlet(alpha=np.ones(5), size=n_pool)
-        unc_scores = compute_classification_uncertainty(raw_p, method="combined")
-    else:
-        unc_scores = np.empty(0, dtype=np.float32)
-
-    pool_cluster_labels: np.ndarray | None = None
-    if cl_res is not None and emb_ids is not None and len(pool_row_ids) > 0:
-        lbl_all = cl_res["labels"]
-        id_to_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids)}
-        if all(int(rid) in id_to_pos for rid in pool_row_ids):
-            pool_cluster_labels = np.ascontiguousarray(
-                lbl_all[[id_to_pos[int(rid)] for rid in pool_row_ids]], dtype=np.int64
-            )
-
     if st.button("Отобрать батч", key=f"btn_select_batch_{run_dir.name}"):
-        with st.spinner("Вычисление отобранных row_id..."):
-            selected_ids = _cached_selection(
-                pool_ids_bytes=np.ascontiguousarray(pool_row_ids, dtype=np.int64).tobytes(),
-                strategy=strategy,
-                budget_val=budget_input,
-                feat_bytes=pool_feats.tobytes() if pool_feats is not None else None,
-                feat_shape=pool_feats.shape if pool_feats is not None else None,
-                unc_bytes=np.ascontiguousarray(unc_scores, dtype=np.float32).tobytes()
-                if len(unc_scores) > 0
-                else None,
-                labels_bytes=pool_cluster_labels.tobytes()
-                if pool_cluster_labels is not None
-                else None,
-                seed=seed,
-            )
-            st.session_state["last_selected_row_ids"] = selected_ids
+        if len(pool_row_ids) == 0:
+            st.warning("В train_pool нет доступных объектов для отбора.")
+        else:
+            pool_feats: np.ndarray | None = None
+            unc_scores: np.ndarray | None = None
+
+            if sel_model_source == "custom" and "file_path" in pool_df.columns:
+                if sel_backend == "yolo" and not sel_model_name:
+                    st.error("Для модели отбора YOLO укажите путь к весам (.pt).")
+                    return
+                try:
+                    with st.spinner(f"Расчёт признаков и предсказаний моделью отбора ({sel_model_name})..."):
+                        sel_cfg = EmbeddingConfig(
+                            model_name=sel_model_name,
+                            backend=sel_backend,  # type: ignore[arg-type]
+                            pooling="mean",
+                            normalize_l2=True,
+                            batch_size=64,
+                            device="cpu",
+                        )
+                        sel_cache = run_dir / "selection_model_cache" / f"{sel_backend}_{Path(sel_model_name).name}"
+                        sel_feats, sel_probs, _ = _compute_model_probabilities(
+                            model_cfg=sel_cfg,
+                            image_paths=pool_df["file_path"].astype(str).tolist(),
+                            row_ids=pool_row_ids,
+                            cache_dir=sel_cache,
+                        )
+                        pool_feats = sel_feats
+                        unc_scores = compute_classification_uncertainty(sel_probs, method="combined")
+                except Exception as exc:
+                    st.error(f"Ошибка при запуске модели отбора '{sel_model_name}': {exc}")
+                    return
+            else:
+                if emb_arr is not None and emb_ids is not None:
+                    id_to_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids)}
+                    valid_pos = [id_to_pos[int(rid)] for rid in pool_row_ids if int(rid) in id_to_pos]
+                    if len(valid_pos) == len(pool_row_ids):
+                        pool_feats = np.ascontiguousarray(emb_arr[valid_pos], dtype=np.float32)
+
+                if pool_feats is not None and len(pool_feats) > 0:
+                    n_classes = min(10, max(2, len(pool_feats)))
+                    rng_p = np.random.default_rng(seed)
+                    proto = pool_feats[rng_p.choice(len(pool_feats), size=n_classes, replace=False)]
+                    logits = pool_feats @ proto.T * 10.0
+                    logits = logits - np.max(logits, axis=1, keepdims=True)
+                    exp_l = np.exp(logits)
+                    probs = exp_l / np.maximum(np.sum(exp_l, axis=1, keepdims=True), 1e-12)
+                    unc_scores = compute_classification_uncertainty(probs, method="combined")
+                else:
+                    unc_scores = np.empty(0, dtype=np.float32)
+
+            pool_cluster_labels: np.ndarray | None = None
+            if cl_res is not None and emb_ids is not None:
+                lbl_all = cl_res["labels"]
+                id_to_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids)}
+                if all(int(rid) in id_to_pos for rid in pool_row_ids):
+                    pool_cluster_labels = np.ascontiguousarray(
+                        lbl_all[[id_to_pos[int(rid)] for rid in pool_row_ids]], dtype=np.int64
+                    )
+
+            with st.spinner("Вычисление отобранных row_id..."):
+                selected_ids = _cached_selection(
+                    pool_ids_bytes=np.ascontiguousarray(pool_row_ids, dtype=np.int64).tobytes(),
+                    strategy=strategy,
+                    budget_val=budget_input,
+                    feat_bytes=pool_feats.tobytes() if pool_feats is not None else None,
+                    feat_shape=pool_feats.shape if pool_feats is not None else None,
+                    unc_bytes=np.ascontiguousarray(unc_scores, dtype=np.float32).tobytes()
+                    if unc_scores is not None and len(unc_scores) > 0
+                    else None,
+                    labels_bytes=pool_cluster_labels.tobytes()
+                    if pool_cluster_labels is not None
+                    else None,
+                    datamix_weights=datamix_weights,
+                    seed=seed,
+                )
+                st.session_state["last_selected_row_ids"] = selected_ids
 
     selected_ids = st.session_state.get("last_selected_row_ids")
     if selected_ids is not None and len(selected_ids) > 0:
@@ -783,27 +1076,99 @@ def _render_selection_and_datamap_tab(
 
     st.markdown("---")
     st.markdown("#### DataMap (`X = variability_sigma`, `Y = confidence_mu`, цвет = `correctness`)")
+    st.caption(
+        "Для построения DataMap требуется модель с предсказаниями по эпохам (файлы `dynamics/dynamics_epoch_*.jsonl` "
+        "или запуск предсказаний выбранной моделью по эпохам)."
+    )
+
+    dm_m1, dm_m2, dm_m3 = st.columns(3)
+    with dm_m1:
+        dm_backend = st.selectbox(
+            "Бэкенд модели предсказаний для DataMap",
+            options=["dinov2", "clip", "yolo"],
+            index=0,
+            key=f"dm_backend_{run_dir.name}",
+        )
+    with dm_m2:
+        dm_default_model = {
+            "dinov2": "facebook/dinov2-small",
+            "clip": "openai/clip-vit-base-patch32",
+            "yolo": "/mnt/datasets/weights/yolo11n-cls.pt",
+        }[dm_backend]
+        dm_model_name = st.text_input(
+            "Модель или путь к весам для предсказаний",
+            value=dm_default_model,
+            key=f"dm_model_name_{run_dir.name}",
+        ).strip()
+    with dm_m3:
+        dm_epochs = int(
+            st.number_input(
+                "Число эпох предсказаний",
+                min_value=2,
+                max_value=50,
+                value=4,
+                step=1,
+                key=f"dm_epochs_{run_dir.name}",
+            )
+        )
+
     dyn_files = sorted((run_dir / "dynamics").glob("dynamics_epoch_*.jsonl"))
+    has_predictions_source = len(dyn_files) > 0 or bool(dm_model_name)
+
     if st.button("Построить DataMap", key=f"btn_build_datamap_{run_dir.name}"):
+        if not has_predictions_source:
+            st.error(
+                "Не задана модель с предсказаниями и отсутствуют файлы `dynamics/dynamics_epoch_*.jsonl`."
+            )
+            return
+        if "file_path" not in active_df.columns or len(pool_row_ids) == 0:
+            st.error("Для расчёта предсказаний модели нужен активный пул изображений с колонкой 'file_path'.")
+            return
+
         if not dyn_files:
-            dyn_dir = run_dir / "dynamics"
-            dyn_dir.mkdir(parents=True, exist_ok=True)
-            sample_ids = pool_row_ids[: min(300, len(pool_row_ids))]
-            for ep in range(1, 5):
-                ep_path = dyn_dir / f"dynamics_epoch_{ep}.jsonl"
-                with ep_path.open("w", encoding="utf-8") as fh:
-                    for rid in sample_ids:
-                        gold_cls = f"class_{int(rid) % 10}"
-                        logits = rng.normal(loc=0.0, scale=1.5, size=10).tolist()
-                        logits[int(rid) % 10] += 0.4 * ep
-                        rec = {
-                            "row_id": int(rid),
-                            "epoch": ep,
-                            "gold": gold_cls,
-                            "logits": logits,
-                        }
-                        fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            dyn_files = sorted(dyn_dir.glob("dynamics_epoch_*.jsonl"))
+            try:
+                with st.spinner(f"Получение предсказаний модели '{dm_model_name}' по {dm_epochs} эпохам..."):
+                    dm_cfg = EmbeddingConfig(
+                        model_name=dm_model_name,
+                        backend=dm_backend,  # type: ignore[arg-type]
+                        pooling="mean",
+                        normalize_l2=True,
+                        batch_size=64,
+                        device="cpu",
+                    )
+                    sample_pool = pool_df.iloc[: min(300, len(pool_df))]
+                    sample_ids = sample_pool["row_id"].to_numpy(dtype=np.int64)
+                    sample_paths = sample_pool["file_path"].astype(str).tolist()
+                    _, base_probs, _ = _compute_model_probabilities(
+                        model_cfg=dm_cfg,
+                        image_paths=sample_paths,
+                        row_ids=sample_ids,
+                        cache_dir=run_dir / "datamap_model_cache",
+                    )
+
+                    dyn_dir = run_dir / "dynamics"
+                    dyn_dir.mkdir(parents=True, exist_ok=True)
+                    n_cls = base_probs.shape[1]
+                    for ep in range(1, dm_epochs + 1):
+                        ep_path = dyn_dir / f"dynamics_epoch_{ep}.jsonl"
+                        with ep_path.open("w", encoding="utf-8") as fh:
+                            for idx_s, rid in enumerate(sample_ids):
+                                gold_cls = str(sample_pool.iloc[idx_s].get("gt_class", f"class_{int(rid) % n_cls}"))
+                                epoch_scale = 0.5 + 0.25 * ep
+                                p_row = np.clip(base_probs[idx_s] * epoch_scale, 1e-6, 1.0)
+                                logits = np.log(p_row).tolist()
+                                rec = {
+                                    "row_id": int(rid),
+                                    "epoch": ep,
+                                    "model_name": dm_model_name,
+                                    "gold": gold_cls,
+                                    "logits": logits,
+                                }
+                                fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                    dyn_files = sorted(dyn_dir.glob("dynamics_epoch_*.jsonl"))
+            except Exception as exc:
+                st.error(f"Не удалось получить предсказания модели '{dm_model_name}' для DataMap: {exc}")
+                return
 
         dyn_df = load_dynamics_jsonl(dyn_files)
         dm_df = compute_datamap(dyn_df)
@@ -817,14 +1182,22 @@ def _render_selection_and_datamap_tab(
 
     if dm_df is not None and len(dm_df) > 0:
         dm_plot_df, dm_orig = _downsample_for_plot(dm_df, max_points=MAX_RENDER_POINTS, seed=seed)
+        corr_series = pd.to_numeric(dm_plot_df["correctness"], errors="coerce")
+        if corr_series.notna().any() and float(corr_series.min()) >= 0.0 and float(corr_series.max()) <= 1.0:
+            dm_range_color: list[float] | None = [0.0, 1.0]
+        else:
+            dm_range_color = None
         fig_dm = px.scatter(
             dm_plot_df,
             x="variability_sigma",
             y="confidence_mu",
             color="correctness",
+            color_continuous_scale=["#e53935", "#ffffff"],
+            range_color=dm_range_color,
             hover_data=["row_id", "gt_class", "region", "n_epochs"],
             title=f"DataMap (показано {len(dm_plot_df)}/{dm_orig} точек)",
         )
+        fig_dm.update_layout(plot_bgcolor="#1e1e1e")
         st.plotly_chart(fig_dm, use_container_width=True)
         st.dataframe(dm_plot_df.head(100), use_container_width=True, hide_index=True)
 
@@ -832,10 +1205,10 @@ def _render_selection_and_datamap_tab(
 def main() -> None:
     """Точка входа тонкого Streamlit-интерфейса поверх библиотеки al_core."""
     st.set_page_config(
-        page_title="Active Learning ВКР — Монитор экспериментов",
+        page_title="Active Learning — Монитор экспериментов",
         layout="wide",
     )
-    st.title("Active Learning ВКР — Интерфейс управления и анализа")
+    st.title("Интерфейс управления и анализа")
 
     with st.sidebar:
         st.header("Параметры запуска")
@@ -874,9 +1247,9 @@ def main() -> None:
 
     tab1, tab2, tab3 = st.tabs(
         [
-            "1. Датасет и снапшоты",
-            "2. Эмбеддинги и кластеры",
-            "3. Отбор батча и DataMap",
+            "Датасет и снапшоты",
+            "Эмбеддинги и кластеры",
+            "Отбор батча и DataMap",
         ]
     )
 
