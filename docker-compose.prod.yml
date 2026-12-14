@@ -1,0 +1,8 @@
+services:
+  al-web:
+    volumes:
+      - al_runs_data:/app/runs
+    command: ["streamlit", "run", "app_streamlit/app.py", "--server.address=0.0.0.0", "--server.port=8501"]
+
+volumes:
+  al_runs_data:
