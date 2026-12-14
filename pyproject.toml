@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "al_core"
+version = "0.1.0"
+description = "Core active learning library for master's thesis experiments and UI backends"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24.0",
+    "pandas>=2.0.0",
+    "pillow>=10.0.0",
+    "scikit-learn>=1.3.0",
+    "scipy>=1.11.0",
+    "optuna>=3.5.0",
+]
+
+[project.optional-dependencies]
+encoders = [
+    "torch>=2.6.0",
+    "torchvision>=0.21.0",
+    "transformers>=4.45.0",
+    "ultralytics>=8.2.0",
+    "hdbscan>=0.8.33",
+]
+cloud = [
+    "boto3>=1.34.0",
+    "datasets>=2.18.0",
+]
+ui = [
+    "streamlit>=1.32.0",
+    "plotly>=5.20.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["al_core*"]
