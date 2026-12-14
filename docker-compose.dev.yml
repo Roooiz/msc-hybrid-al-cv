@@ -1,0 +1,13 @@
+services:
+  al-web:
+    volumes:
+      - type: bind
+        source: ./al_core
+        target: /app/al_core
+      - type: bind
+        source: ./app_streamlit
+        target: /app/app_streamlit
+      - type: bind
+        source: ./runs
+        target: /app/runs
+    command: ["streamlit", "run", "app_streamlit/app.py", "--server.address=0.0.0.0", "--server.port=8501", "--server.runOnSave=true"]
