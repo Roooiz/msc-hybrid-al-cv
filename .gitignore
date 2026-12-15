@@ -10,6 +10,9 @@ dist/
 venv/
 env/
 
+# Logs
+*log
+
 # ML artifacts, caches & large datasets
 data/
 cache/
