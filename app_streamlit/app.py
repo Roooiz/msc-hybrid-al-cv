@@ -17,15 +17,16 @@ from al_core.device import DevicePreference, resolve_device
 from al_core.dim_reduction import fit_transform_pca, project_for_visualization
 from al_core.embeddings import EmbeddingConfig, EmbeddingExtractor
 from al_core.history import HistoryManager
-from al_core.selection import (
-    compute_classification_uncertainty,
-    resolve_budget,
-    select_batch,
-)
-from al_core.tuning import tune_clustering_with_optuna
+from al_core.strategy_orchestrator import resolve_budget, select_batch
+from al_core.uncertainty_selector import compute_classification_uncertainty
 
 DEFAULT_RUNS_ROOT = Path("runs")
 MAX_RENDER_POINTS = 10000
+
+
+def _state_key(run_dir: Path, name: str) -> str:
+    """Формирует ключ st.session_state, изолированный по каталогу эксперимента."""
+    return f"{run_dir.name}__{name}"
 
 
 def _list_run_directories(runs_root: Path) -> list[Path]:
@@ -207,6 +208,7 @@ def _cached_selection(
     unc_bytes: bytes | None,
     labels_bytes: bytes | None,
     datamix_weights: tuple[float, float, float] | None,
+    diversity_in_buckets: bool,
     seed: int,
 ) -> np.ndarray:
     """Кэширует расчёт батча отбора row_id по кнопке в UI."""
@@ -220,62 +222,39 @@ def _cached_selection(
     lbls = np.frombuffer(labels_bytes, dtype=np.int64).copy() if labels_bytes is not None else None
 
     buckets: dict[str, np.ndarray] | None = None
-    bucket_ratios: dict[str, float] | None = None
+    quotas: dict[str, float] | None = None
     if strategy == "datamix" and unc is not None and len(pool_ids) > 0:
-        w_easy, w_hard, w_neg = datamix_weights if datamix_weights is not None else (0.25, 0.40, 0.35)
-        w_sum = max(1e-8, float(w_easy + w_hard + w_neg))
+        w_easy, w_err, w_unc = datamix_weights if datamix_weights is not None else (0.25, 0.40, 0.35)
+        w_sum = max(1e-8, float(w_easy + w_err + w_unc))
         r_easy = float(w_easy) / w_sum
-        r_hard = float(w_hard) / w_sum
-        r_neg = float(w_neg) / w_sum
+        r_err = float(w_err) / w_sum
+        r_unc = float(w_unc) / w_sum
 
         q_low = float(np.quantile(unc, r_easy))
-        q_high = float(np.quantile(unc, min(1.0, r_easy + r_hard)))
+        q_high = float(np.quantile(unc, min(1.0, r_easy + r_err)))
         buckets = {
             "easy": pool_ids[unc <= q_low],
-            "hard": pool_ids[(unc > q_low) & (unc <= q_high)],
-            "negative": pool_ids[unc > q_high],
+            "error": pool_ids[(unc > q_low) & (unc <= q_high)],
+            "uncertain": pool_ids[unc > q_high],
         }
-        bucket_ratios = {
+        quotas = {
             "easy": r_easy,
-            "hard": r_hard,
-            "negative": r_neg,
+            "error": r_err,
+            "uncertain": r_unc,
         }
 
-    # select_batch в al_core.selection принимает buckets/bucket_ratios или взвешивает корзины через uncertainty_scores
-    effective_unc = unc
-    if strategy == "datamix" and unc is not None and len(pool_ids) > 0:
-        w_easy, w_hard, w_neg = datamix_weights if datamix_weights is not None else (0.25, 0.40, 0.35)
-        w_sum = max(1e-8, float(w_easy + w_hard + w_neg))
-        r_easy, r_hard, r_neg = float(w_easy) / w_sum, float(w_hard) / w_sum, float(w_neg) / w_sum
-        q_low = float(np.quantile(unc, r_easy))
-        q_high = float(np.quantile(unc, min(1.0, r_easy + r_hard)))
-        weights = np.ones_like(unc, dtype=np.float32)
-        weights[unc <= q_low] = max(1e-3, r_easy)
-        weights[(unc > q_low) & (unc <= q_high)] = max(1e-3, r_hard)
-        weights[unc > q_high] = max(1e-3, r_neg)
-        effective_unc = (unc * weights).astype(np.float32, copy=False)
-
-    try:
-        return select_batch(
-            pool_row_ids=pool_ids,
-            budget=budget_val,
-            strategy=strategy,  # type: ignore[arg-type]
-            features=feats,
-            uncertainty_scores=effective_unc,
-            cluster_labels=lbls,
-            buckets=buckets,
-            seed=seed,
-        )
-    except TypeError:
-        return select_batch(
-            pool_row_ids=pool_ids,
-            budget=budget_val,
-            strategy=strategy,  # type: ignore[arg-type]
-            features=feats,
-            uncertainty_scores=effective_unc,
-            cluster_labels=lbls,
-            seed=seed,
-        )
+    return select_batch(
+        pool_row_ids=pool_ids,
+        budget=budget_val,
+        strategy=strategy,  # type: ignore[arg-type]
+        features=feats,
+        uncertainty_scores=unc,
+        cluster_labels=lbls,
+        buckets=buckets,
+        quotas=quotas,
+        diversity_in_buckets=diversity_in_buckets,
+        seed=seed,
+    )
 
 
 def _compute_model_probabilities(
@@ -286,7 +265,7 @@ def _compute_model_probabilities(
 ) -> tuple[np.ndarray, np.ndarray, dict[str, Any]]:
     """Получает эмбеддинги и псевдо-вероятности классов для выбранной модели отбора/анализа."""
     extractor = EmbeddingExtractor(model_cfg)
-    emb_arr, aligned_ids, meta = extractor.extract_from_images(
+    emb_arr, _aligned_ids, meta = extractor.extract_from_images(
         image_paths=image_paths,
         row_ids=row_ids,
         cache_dir=cache_dir,
@@ -330,6 +309,9 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
         key=f"upload_manifest_{run_dir.name}",
     )
 
+    scan_state_key = _state_key(run_dir, "scanned_images_df")
+    manifest_state_key = _state_key(run_dir, "active_manifest")
+
     if st.button("Найти все изображения", key=f"btn_scan_images_{run_dir.name}"):
         try:
             with st.spinner("Сканирование каталога через al_core.dataset..."):
@@ -346,16 +328,16 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
             if scanned_df.empty:
                 st.warning("Изображения (.png, .jpg, .jpeg, .webp, .bmp) по указанному пути не найдены.")
             else:
-                st.session_state["scanned_images_df"] = scanned_df
+                st.session_state[scan_state_key] = scanned_df
                 scanned_df.to_csv(run_dir / "scanned_files.csv", index=False)
                 st.success(f"Найдено изображений: {len(scanned_df)}")
         except Exception as exc:
             st.error(f"Ошибка при сканировании каталога: {exc}")
 
-    scanned_df = st.session_state.get("scanned_images_df")
+    scanned_df = st.session_state.get(scan_state_key)
     if scanned_df is None and (run_dir / "scanned_files.csv").exists():
         scanned_df = pd.read_csv(run_dir / "scanned_files.csv")
-        st.session_state["scanned_images_df"] = scanned_df
+        st.session_state[scan_state_key] = scanned_df
 
     if isinstance(scanned_df, pd.DataFrame) and not scanned_df.empty:
         st.markdown("#### Список найденных изображений (листается постранично)")
@@ -363,7 +345,7 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
 
         if st.button("Создать снапшот из найденного списка", key=f"btn_init_from_scan_{run_dir.name}"):
             snap = history_mgr.init_from_manifest(scanned_df, seed=seed, pool_mode="standard")
-            st.session_state["active_manifest"] = history_mgr.get_active_manifest()
+            st.session_state[manifest_state_key] = history_mgr.get_active_manifest()
             st.success(f"Создан снапшот: {snap.snapshot_id} (записей: {snap.n_total})")
 
     snapshots = history_mgr.list_snapshots()
@@ -371,10 +353,10 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
         st.info("Снапшоты ещё не созданы. Укажите путь к папке и нажмите «Найти все изображения».")
         return
 
-    active_df = st.session_state.get("active_manifest")
+    active_df = st.session_state.get(manifest_state_key)
     if active_df is None or not isinstance(active_df, pd.DataFrame):
         _, active_df = history_mgr.load_active_snapshot()
-        st.session_state["active_manifest"] = active_df
+        st.session_state[manifest_state_key] = active_df
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Всего записей", int(len(active_df)))
@@ -410,7 +392,7 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
         if st.button("Применить режим пула", key=f"btn_apply_pool_{run_dir.name}"):
             if pool_mode_choice == "long_tail":
                 snap = history_mgr.apply_long_tail(mu=float(mu_val), seed=seed, min_per_class=1)
-                st.session_state["active_manifest"] = history_mgr.get_active_manifest()
+                st.session_state[manifest_state_key] = history_mgr.get_active_manifest()
                 st.success(f"Применён long_tail (mu={mu_val:.2f}), снапшот: {snap.snapshot_id}")
             else:
                 base_manifest_path = run_dir / "scanned_files.csv"
@@ -420,7 +402,7 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
                         seed=seed,
                         pool_mode="standard",
                     )
-                    st.session_state["active_manifest"] = history_mgr.get_active_manifest()
+                    st.session_state[manifest_state_key] = history_mgr.get_active_manifest()
                     st.success(f"Восстановлен режим standard, снапшот: {snap.snapshot_id}")
 
     st.markdown("#### История снапшотов и переключение активного состояния")
@@ -436,13 +418,20 @@ def _render_dataset_and_history_tab(run_dir: Path, history_mgr: HistoryManager, 
     )
     if st.button("Загрузить выбранный снапшот", key=f"btn_load_snap_{run_dir.name}"):
         snap_obj, snap_df = history_mgr.load_snapshot(selected_snap_id)
-        st.session_state["active_manifest"] = snap_df
+        st.session_state[manifest_state_key] = snap_df
         st.info(f"Загружен снапшот {snap_obj.snapshot_id} (action={snap_obj.action})")
 
 
 def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, seed: int) -> None:
     """Вкладка эмбеддингов, PCA, кластеризации (K-Means / HDBSCAN + Optuna) и 2D-проекции."""
     st.subheader("Эмбеддинги, PCA, кластеризация и 2D-проекция")
+
+    emb_key = _state_key(run_dir, "embeddings")
+    emb_ids_key = _state_key(run_dir, "embedding_row_ids")
+    emb_meta_key = _state_key(run_dir, "embedding_meta")
+    last_cfg_key = _state_key(run_dir, "last_embedding_cfg")
+    cl_key = _state_key(run_dir, "clustering_result")
+    tune_key = _state_key(run_dir, "tuning_result")
 
     st.markdown("#### Вычислительное устройство")
     dev_col1, dev_col2 = st.columns([1, 2])
@@ -577,10 +566,10 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         full_meta["dtype"] = str(emb_arr.dtype)
         full_meta["device_info"] = actual_dev_info
 
-        st.session_state["embeddings"] = emb_arr
-        st.session_state["embedding_row_ids"] = aligned_ids
-        st.session_state["embedding_meta"] = full_meta
-        st.session_state["last_embedding_cfg"] = cfg.to_dict()
+        st.session_state[emb_key] = emb_arr
+        st.session_state[emb_ids_key] = aligned_ids
+        st.session_state[emb_meta_key] = full_meta
+        st.session_state[last_cfg_key] = cfg.to_dict()
         np.save(run_dir / "embeddings.npy", emb_arr)
         np.save(run_dir / "row_ids.npy", aligned_ids)
         (run_dir / "embeddings_meta.json").write_text(
@@ -591,10 +580,12 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
             f"устройство={actual_dev_info['torch_device']}, модель={model_name})."
         )
 
-    emb_arr = st.session_state.get("embeddings")
+    emb_arr = st.session_state.get(emb_key)
     if emb_arr is None and (run_dir / "embeddings.npy").exists():
         emb_arr = np.load(run_dir / "embeddings.npy").astype(np.float32, copy=False)
-        st.session_state["embeddings"] = emb_arr
+        st.session_state[emb_key] = emb_arr
+    if st.session_state.get(emb_ids_key) is None and (run_dir / "row_ids.npy").exists():
+        st.session_state[emb_ids_key] = np.load(run_dir / "row_ids.npy").astype(np.int64, copy=False)
 
     if emb_arr is None or emb_arr.ndim != 2 or emb_arr.shape[0] == 0:
         st.info("Сначала извлеките или загрузите эмбеддинги нажатием кнопки выше.")
@@ -633,7 +624,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
             key=f"proj_method_{run_dir.name}",
         )
 
-    opt_col1, opt_col2, opt_col3 = st.columns([1, 1, 2])
+    opt_col1, opt_col2, _opt_col3 = st.columns([1, 1, 2])
     with opt_col1:
         optuna_trials = st.number_input(
             "Optuna trials",
@@ -675,7 +666,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
                 max_noise_ratio=0.35,
                 seed=seed,
             )
-            st.session_state["clustering_result"] = cl_res
+            st.session_state[cl_key] = cl_res
 
     if st.button("Подобрать гиперпараметры через Optuna", key=f"btn_optuna_{run_dir.name}"):
         with st.spinner("Оптимизация гиперпараметров (TPESampler)..."):
@@ -687,9 +678,9 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
                 n_trials=int(optuna_trials),
                 seed=seed,
             )
-            st.session_state["tuning_result"] = tune_res
+            st.session_state[tune_key] = tune_res
 
-    tuning_res = st.session_state.get("tuning_result")
+    tuning_res = st.session_state.get(tune_key)
     if tuning_res is not None:
         st.success(
             f"Лучшие параметры Optuna ({tuning_res['metric_name']}={tuning_res['best_score']:.4f}): "
@@ -697,7 +688,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
         )
         st.dataframe(tuning_res["trials_df"], use_container_width=True, hide_index=True)
 
-    cl_res = st.session_state.get("clustering_result")
+    cl_res = st.session_state.get(cl_key)
     labels_all = cl_res["labels"] if cl_res is not None else np.zeros(emb_arr.shape[0], dtype=np.int64)
 
     if cl_res is not None:
@@ -758,7 +749,7 @@ def _render_embeddings_and_clusters_tab(run_dir: Path, active_df: pd.DataFrame, 
             )
         )
 
-        emb_ids_arr = st.session_state.get("embedding_row_ids")
+        emb_ids_arr = st.session_state.get(emb_ids_key)
         if emb_ids_arr is None:
             emb_ids_arr = active_df["row_id"].to_numpy(dtype=np.int64)
         id_to_emb_pos = {int(rid): int(pos) for pos, rid in enumerate(emb_ids_arr)}
@@ -827,6 +818,14 @@ def _render_selection_and_datamap_tab(
     """Вкладка отбора батча по стратегиям AL, фиксации разметки и построения DataMap."""
     st.subheader("Отбор батча (AL стратегии), разметка и DataMap")
 
+    emb_key = _state_key(run_dir, "embeddings")
+    emb_ids_key = _state_key(run_dir, "embedding_row_ids")
+    last_cfg_key = _state_key(run_dir, "last_embedding_cfg")
+    cl_key = _state_key(run_dir, "clustering_result")
+    selected_key = _state_key(run_dir, "last_selected_row_ids")
+    manifest_state_key = _state_key(run_dir, "active_manifest")
+    dm_state_key = _state_key(run_dir, "datamap_df")
+
     pool_df = active_df[active_df["split"] == "train_pool"].copy()
     pool_row_ids = pool_df["row_id"].to_numpy(dtype=np.int64)
 
@@ -865,7 +864,7 @@ def _render_selection_and_datamap_tab(
                 key=f"sel_model_name_{run_dir.name}",
             ).strip()
         else:
-            last_cfg = st.session_state.get("last_embedding_cfg") or {}
+            last_cfg = st.session_state.get(last_cfg_key) or {}
             sel_model_name = str(last_cfg.get("model_name", "facebook/dinov2-small"))
             st.text_input(
                 "Активная модель эмбеддингов",
@@ -921,8 +920,9 @@ def _render_selection_and_datamap_tab(
             )
 
     datamix_weights: tuple[float, float, float] | None = None
+    diversity_in_buckets = False
     if strategy == "datamix":
-        st.markdown("##### Доли корзины DataMix (`easy`, `hard`, `negative`)")
+        st.markdown("##### Доли корзин DataMix (`easy`, `error`, `uncertain`)")
         dm_w1, dm_w2, dm_w3 = st.columns(3)
         with dm_w1:
             w_easy = float(
@@ -930,50 +930,55 @@ def _render_selection_and_datamap_tab(
                     "Доля easy",
                     min_value=0.0,
                     max_value=1.0,
-                    value=0.25,
+                    value=0.20,
                     step=0.05,
                     key=f"dm_easy_{run_dir.name}",
                 )
             )
         with dm_w2:
-            w_hard = float(
+            w_err = float(
                 st.slider(
-                    "Доля hard",
+                    "Доля error",
                     min_value=0.0,
                     max_value=1.0,
                     value=0.40,
                     step=0.05,
-                    key=f"dm_hard_{run_dir.name}",
+                    key=f"dm_error_{run_dir.name}",
                 )
             )
         with dm_w3:
-            w_neg = float(
+            w_unc = float(
                 st.slider(
-                    "Доля negative",
+                    "Доля uncertain",
                     min_value=0.0,
                     max_value=1.0,
-                    value=0.35,
+                    value=0.40,
                     step=0.05,
-                    key=f"dm_neg_{run_dir.name}",
+                    key=f"dm_uncertain_{run_dir.name}",
                 )
             )
-        w_total = w_easy + w_hard + w_neg
+        diversity_in_buckets = st.checkbox(
+            "Внутрикорзинный diversity (k-center по эмбеддингам)",
+            value=True,
+            key=f"dm_div_buckets_{run_dir.name}",
+        )
+        w_total = w_easy + w_err + w_unc
         if w_total <= 0.0:
-            st.warning("Сумма долей easy + hard + negative равна 0; используются равные доли (1/3, 1/3, 1/3).")
+            st.warning("Сумма долей easy + error + uncertain равна 0; используются равные доли (1/3, 1/3, 1/3).")
             datamix_weights = (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
         else:
-            datamix_weights = (w_easy / w_total, w_hard / w_total, w_neg / w_total)
+            datamix_weights = (w_easy / w_total, w_err / w_total, w_unc / w_total)
             st.caption(
                 f"Нормированные доли DataMix: easy={datamix_weights[0]:.2f}, "
-                f"hard={datamix_weights[1]:.2f}, negative={datamix_weights[2]:.2f}"
+                f"error={datamix_weights[1]:.2f}, uncertain={datamix_weights[2]:.2f}"
             )
 
     resolved_k = resolve_budget(len(pool_row_ids), budget_input)
     st.caption(f"Доступно в train_pool: {len(pool_row_ids)} | Итоговый размер батча: {resolved_k}")
 
-    emb_arr = st.session_state.get("embeddings")
-    emb_ids = st.session_state.get("embedding_row_ids")
-    cl_res = st.session_state.get("clustering_result")
+    emb_arr = st.session_state.get(emb_key)
+    emb_ids = st.session_state.get(emb_ids_key)
+    cl_res = st.session_state.get(cl_key)
 
     if st.button("Отобрать батч", key=f"btn_select_batch_{run_dir.name}"):
         if len(pool_row_ids) == 0:
@@ -1036,6 +1041,7 @@ def _render_selection_and_datamap_tab(
                         lbl_all[[id_to_pos[int(rid)] for rid in pool_row_ids]], dtype=np.int64
                     )
 
+            use_div_buckets = bool(diversity_in_buckets and pool_feats is not None and len(pool_feats) == len(pool_row_ids))
             with st.spinner("Вычисление отобранных row_id..."):
                 selected_ids = _cached_selection(
                     pool_ids_bytes=np.ascontiguousarray(pool_row_ids, dtype=np.int64).tobytes(),
@@ -1050,11 +1056,12 @@ def _render_selection_and_datamap_tab(
                     if pool_cluster_labels is not None
                     else None,
                     datamix_weights=datamix_weights,
+                    diversity_in_buckets=use_div_buckets,
                     seed=seed,
                 )
-                st.session_state["last_selected_row_ids"] = selected_ids
+                st.session_state[selected_key] = selected_ids
 
-    selected_ids = st.session_state.get("last_selected_row_ids")
+    selected_ids = st.session_state.get(selected_key)
     if selected_ids is not None and len(selected_ids) > 0:
         sel_list = [int(x) for x in np.asarray(selected_ids, dtype=np.int64).tolist()]
         st.write(f"Отобрано row_id ({len(sel_list)}): {sel_list[:50]}")
@@ -1071,7 +1078,7 @@ def _render_selection_and_datamap_tab(
                 action=f"select_{strategy}",
                 seed=seed,
             )
-            st.session_state["active_manifest"] = history_mgr.get_active_manifest()
+            st.session_state[manifest_state_key] = history_mgr.get_active_manifest()
             st.success(f"Разметка зафиксирована в снапшоте {snap.snapshot_id}")
 
     st.markdown("---")
@@ -1173,12 +1180,12 @@ def _render_selection_and_datamap_tab(
         dyn_df = load_dynamics_jsonl(dyn_files)
         dm_df = compute_datamap(dyn_df)
         dm_df.to_csv(run_dir / "datamap.csv", index=False)
-        st.session_state["datamap_df"] = dm_df
+        st.session_state[dm_state_key] = dm_df
 
-    dm_df = st.session_state.get("datamap_df")
+    dm_df = st.session_state.get(dm_state_key)
     if dm_df is None and (run_dir / "datamap.csv").exists():
         dm_df = pd.read_csv(run_dir / "datamap.csv")
-        st.session_state["datamap_df"] = dm_df
+        st.session_state[dm_state_key] = dm_df
 
     if dm_df is not None and len(dm_df) > 0:
         dm_plot_df, dm_orig = _downsample_for_plot(dm_df, max_points=MAX_RENDER_POINTS, seed=seed)
@@ -1236,12 +1243,13 @@ def main() -> None:
         )
 
     history_mgr = HistoryManager(selected_run_dir)
+    manifest_state_key = _state_key(selected_run_dir, "active_manifest")
     snapshots = history_mgr.list_snapshots()
     if snapshots:
-        active_df = st.session_state.get("active_manifest")
+        active_df = st.session_state.get(manifest_state_key)
         if active_df is None or not isinstance(active_df, pd.DataFrame):
             _, active_df = history_mgr.load_active_snapshot()
-            st.session_state["active_manifest"] = active_df
+            st.session_state[manifest_state_key] = active_df
     else:
         active_df = pd.DataFrame(columns=["row_id", "split", "gt_class", "is_labeled"])
 
