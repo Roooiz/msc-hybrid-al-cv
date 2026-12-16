@@ -160,7 +160,7 @@ print("Активный снапшот:", snap_lt.snapshot_id, "Размечен
 
 ```python
 import numpy as np
-from al_core.selection import compute_classification_uncertainty, select_batch
+from al_core.strategy_orchestrator import compute_classification_uncertainty, select_batch
 from al_core.datamap import compute_datamap, load_dynamics_jsonl
 
 probs = np.array([
